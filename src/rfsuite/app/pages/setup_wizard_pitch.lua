@@ -4,6 +4,10 @@
 -- (9 degrees). The pages:
 --
 --   safety     the motor is unplugged, the blades are measured in this step
+--   boom       the blades along the boom (#2801): a top view asks the pilot to turn the head by hand
+--              until both main blades lie along the tail boom, and to confirm it. Both measurements
+--              start from there (the cyclic is held over roll, #2709), so the measuring pages are
+--              not reached before the confirmation
 --   coll_measure  collective held at 9 degrees (mixer override, roll and pitch at 0); the pilot measures
 --              the blade pitch with a gauge and enters it, and Calibrate scales the collective input's
 --              rate so 9 degrees comes out as 9 degrees (lib/setup_wizard_heli.lua's calibratedRate()).
@@ -11,7 +15,8 @@
 --   coll_fine  the collective rate itself, in 0.1 %
 --   cyc_measure  blades along the boom as for the collective, roll held at 9 degrees; Calibrate scales roll
 --              and pitch together (#2709: roll is held, so the head does not have to be turned)
---   cyc_fine   both rates, in 0.1 %
+--   cyc_fine   the cyclic rate, in 0.1 %: one row for roll and pitch together (#2707), as Geometry and the
+--              Configurator have one cyclic calibration
 --   lim_cyc, lim_coll, lim_total  the hard limits of the mixer (the same for every profile): the most
 --              blade pitch the FC will ever command, in 0.1 degree
 --   full       the collective pitch at full stick: one row per rate profile the profile switch picks
@@ -48,6 +53,7 @@ local T = {
   fineText = "@i18n(app.modules.setup_wizard.pit_fine_text)@",
   measured = "@i18n(app.modules.setup_wizard.pit_measured)@",
   rate = "@i18n(app.modules.setup_wizard.pit_rate)@",
+  cyclic = "@i18n(app.modules.setup_wizard.rates_axis_cyclic)@",
   calibrate = "@i18n(app.modules.setup_wizard.pit_calibrate)@",
   calibrated = "@i18n(app.modules.setup_wizard.pit_calibrated)@",
   checkZero = "@i18n(app.modules.setup_wizard.pit_check_zero)@",
@@ -65,6 +71,10 @@ local T = {
   actualNote = "@i18n(app.modules.setup_wizard.rates_actual_note)@",
   profileFmt = "@i18n(app.modules.setup_wizard.pit_profile_fmt)@",
   start = "@i18n(app.modules.setup_wizard.btn_start)@",
+  boomTitle = "@i18n(app.modules.setup_wizard.pit_boom_title)@",
+  boomText = "@i18n(app.modules.setup_wizard.pit_boom_text)@",
+  boomCheck = "@i18n(app.modules.setup_wizard.pit_boom_check)@",
+  boomNext = "@i18n(app.modules.setup_wizard.pit_boom_next)@",
   next = "@i18n(app.modules.setup_wizard.btn_next)@",
   loading = "@i18n(app.msg_loading)@",
   loadFailed = "@i18n(app.msg_load_failed_body)@",
@@ -138,9 +148,14 @@ local function new(wiz)
   -- The first page: the blades at zero pitch, the EdgeTX suite picture (not a swash picture).
   local safetyPicture = art.image("pitch-0", PICTURE_W, PICTURE_H)
   local pitchPicture = art.image("pitch-9", PICTURE_W, PICTURE_H)
+  -- The top view of the boom card (bin/setup_wizard_art/draw_blades_along_boom.py). Its bitmap
+  -- is loaded when the card is first drawn and lives with this layout, which goes with the step.
+  local boomPicture = art.image("blades-boom", PICTURE_W, PICTURE_H)
 
   local screen = "safety"
   local answers = {motor = false}
+  -- The blades along the boom, confirmed on the boom card (kept while the step is open).
+  local boomAnswers = {boom = false}
   local measured = TEST_DEGREES * 10   -- tenths of a degree
   local calibratedNote = false
   local holding = nil                  -- the hold table sent, or nil
@@ -304,7 +319,13 @@ local function new(wiz)
   local function backward()
     local list = pageList()
     local i = pageIndex(screen)
-    if i == nil or i <= 1 then go("safety") else go(list[i - 1]) end
+    if i == nil or i <= 1 then go("boom") else go(list[i - 1]) end
+  end
+
+  -- The way to the measuring pages: only once the blades are confirmed along the boom.
+  local function boomForward()
+    if boomAnswers.boom ~= true then return end
+    go(pageList()[1])
   end
 
   local function calibrate()
@@ -332,6 +353,36 @@ local function new(wiz)
         end)
       end,
       "%", 1}}
+  end
+
+  -- The cyclic rate as one number field (#2707): the held axis's rate is shown, and a value
+  -- typed in sets roll and pitch together, each keeping its sign. Two rows let the pitch row,
+  -- whose axis is not held, change without a reading at the gauge, and Mixer > Geometry has one
+  -- cyclic calibration, so a difference was gone at its next save of that value.
+  local function cyclicRateRow()
+    return {label = T.rate .. " " .. T.cyclic, number = {RATE_MIN, RATE_MAX,
+      function()
+        local input = wiz.inputs.roll
+        return math.abs(input and input.rate or 0)
+      end,
+      function(value)
+        for _, axis in ipairs(GROUP.cyc_fine) do
+          wiz.editInput(axis, function(input)
+            local sign = (input.rate or 0) < 0 and -1 or 1
+            input.rate = sign * heli.clamp(math.floor(value + 0.5), RATE_MIN, RATE_MAX)
+          end)
+        end
+      end,
+      "%", 1}}
+  end
+
+  -- The rate rows of a page: the cyclic pages have one for roll and pitch together
+  local function addRateRows(rows, name)
+    if name == "cyc_measure" or name == "cyc_fine" then
+      rows[#rows + 1] = cyclicRateRow()
+      return
+    end
+    for _, axis in ipairs(GROUP[name]) do rows[#rows + 1] = rateRow(axis) end
   end
 
   -- Current limit, tenths of a degree.
@@ -391,13 +442,33 @@ local function new(wiz)
 
   local function buildSafety()
     scr:text(T.title, T.safety)
-    scr:step(1, #pageList() + 1)
+    scr:step(1, #pageList() + 2)
     scr:picture(safetyPicture)
     return scr:safety(answers, {{key = "motor", label = T.motorOff}}, T.start, function()
-      go(pageList()[1])
+      go("boom")
     end, {
       {note = T.intro, plain = true},
     })
+  end
+
+  -- The blades along the boom (#2801): one Yes/No, and Next only once it is Yes.
+  local function buildBoom()
+    scr:text(T.boomTitle, T.boomText)
+    scr:step(2, #pageList() + 2)
+    scr:picture(boomPicture)
+    local ready = boomAnswers.boom == true
+    local field = scr:checks({
+      {label = T.boomCheck, toggle = {
+        function() return boomAnswers.boom == true end,
+        function(v)
+          boomAnswers.boom = v and true or false
+          wiz.rebuild()
+        end}},
+      {note = T.boomNext, plain = true},
+    }, (not ready) and 1 or nil)
+    local rowField = scr:row(function() go("safety") end, nil,
+      {text = T.next, disabled = not ready, press = boomForward})
+    return field or rowField
   end
 
   -- The most the stepper holds on this page, tenths of a degree: the stored limit of the page's
@@ -440,7 +511,7 @@ local function new(wiz)
         function() return measured end,
         function(value) measured = heli.clamp(math.floor(value + 0.5), MEASURE_MIN, MEASURE_MAX) end,
         DEG, 1}}
-      for _, axis in ipairs(GROUP[name]) do rows[#rows + 1] = rateRow(axis) end
+      addRateRows(rows, name)
       rows[#rows + 1] = {answer = T.calibrate, press = calibrate, needsMotion = true}
       -- The result sits under the button, so the header does not move when it appears.
       if calibratedNote then rows[#rows + 1] = {note = T.calibrated} end
@@ -455,7 +526,7 @@ local function new(wiz)
     scr:text(coll and T.collTitle or T.cycTitle, T.fineText)
     scr:picture(pitchPicture)
     local rows = {}
-    for _, axis in ipairs(GROUP[name]) do rows[#rows + 1] = rateRow(axis) end
+    addRateRows(rows, name)
     return finish(scr:checks(rows), back, forwardSpec)
   end
 
@@ -503,11 +574,14 @@ local function new(wiz)
 
   function self.build()
     scr:begin()
+    -- No measuring page before the blades are confirmed along the boom: nothing is held then.
+    if screen ~= "safety" and boomAnswers.boom ~= true then screen = "boom" end
     hold()
     if screen == "safety" then return buildSafety() end
+    if screen == "boom" then return buildBoom() end
     local list = pageList()
     local i = pageIndex(screen) or 1
-    scr:step(i + 1, #list + 1)
+    scr:step(i + 2, #list + 2)
     -- The way forward: Next, and on the last page the footer's Save and continue (or Save and finish).
     local forwardSpec = i < #list and {text = T.next, press = forward} or wiz.forward()
     local back = backward
