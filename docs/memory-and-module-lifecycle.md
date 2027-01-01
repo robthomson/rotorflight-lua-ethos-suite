@@ -237,6 +237,13 @@ eviction converts a bounded, one-time pool into closure sets that grow
 linearly with the number of page visits, which is the exact thing §8's
 pooling exists to prevent.
 
+> **From Ethos 26.2.2 on (#3006):** Ethos releases form callbacks when a
+> dialog or page closes, so the retained widget no longer keeps the old
+> closure alive, and the argument above does not hold there. `app/tool.lua`
+> releases the field cache when the tool closes, and only then
+> (`lib/ethos_version.lua`, `fieldCacheReleasable`). On 26.2.0 and 26.2.1 the
+> argument holds and the cache is kept.
+
 Measured by replaying every page's real field inventory (356 field shapes
 across 33 pages, taken from the pages' own spec tables) through
 `app/field_layout.lua` on Lua 5.4, opening each page, building every
@@ -808,19 +815,21 @@ it resumes. On `close()` the tool:
   next open (`unloadTask()` does the same at the end of its unload);
 - clears its local references (`nav`, `menuContainer`, the guards, `memstats`,
   `armedGating`, the menu tables) before collecting;
-- removes every `rfsuite.app.*` module except `rfsuite.app.tool`,
-  `rfsuite.app.field_layout` and `rfsuite.lib.esc_current_limit`, and every
+- removes every `rfsuite.app.*` module except `rfsuite.app.tool` and
+  `rfsuite.lib.esc_current_limit`, and `rfsuite.app.field_layout` from Ethos
+  26.2.2 on (kept before that or when the version cannot be read), and every
   captured `lib.*` module the task or dashboard did not ask for
   (`lib/require.lua` marks those shared); a shared key keeps its bookkeeping
   (`shared`, `loadedOwner`, `loadedBy`) so a later task unload cannot drop it;
   `esc_current_limit` is kept because
   `pendingLimit` waits for the session's next `session.update` to carry the MCU
   ID, and unloading it with its subscription would lose that figure (#2355);
-- collects, and leaves `field_layout`'s pool in place.
+- collects, and leaves `field_layout`'s pool in place before Ethos 26.2.2.
 
-`field_layout` is deliberately kept: its accessor pool is bounded by field
-shape, and evicting it per close is exactly the §8a regression (fresh closure
-sets per visit while retained Ethos widgets still hold the old ones). The pool
+`field_layout` is kept on Ethos before 26.2.2: its accessor pool is bounded by
+field shape, and evicting it per close is exactly the §8a regression (fresh
+closure sets per visit while retained Ethos widgets still hold the old ones).
+From 26.2.2 on the cache is released when the tool closes (§8a, #3006). The pool
 cost is real but bounded — after visiting Governor > General once, the kept
 module and its 12-slot pool cost about 27 KB; a session that never opens such a
 page does not load it. `app/page_runtime.lua`'s `owedRestarts` moved to
@@ -904,6 +913,45 @@ copies of a stateful module, which `lib/require.lua` explains must never happen:
   preferences file and may save defaults or migrations) and requests a theme
   reload; the ActiveLook handler recomputes its settings and alert limits,
   reconfigures alerts and resets its runtime/display.
+
+### 13.2 The dashboard is freed while the tool is open (#2973)
+
+§13.1 is about what the tool itself leaves behind. The dashboard is the other
+half of the scene in #2965: with a tool open it only paused, and its theme,
+`engine.lua`, `context.lua` and the objects stayed loaded under the tool.
+
+- **When.** `app/tool.lua` publishes `tool.opening` at the start of `create()`,
+  before `captureAppOn()` and before `createSession()`. Every way into the tool
+  goes through `create()`: the toolbar, the system menu and an Ethos tile. The
+  dashboard's handler is subscribed `uncaptured`, and the event comes before the
+  tool's capture is on, so nothing it does is attributed to the tool.
+- **Order.** The handler first marks every open dashboard widget for a rebuild
+  (`markForRebuild()`: not warm, splash on, prewarm reset), then frees
+  (`releaseDashboardModules()`). If Ethos's instruction limit cuts the release
+  short, the widget still rebuilds behind the splash. The handler costs about
+  2,200 instructions; `create()` including it about 12,800 of 20,000 (desktop).
+- **What is freed.** `clearThemeCache()`, the references to the context and the
+  engine, and every `package.loaded` key that contains `widgets.dashboard.`,
+  each followed by `require_capture.forget()` as in §13.1. The key is searched,
+  not matched at its start: theme modules load through `SCRIPTS:/` paths, so
+  their keys read `rfsuite.SCRIPTS:.rfsuite.widgets.dashboard.themes.<t>.common`.
+  Dropping only the keys frees nothing (measured: 0.4 kB); the memory is held by
+  the widget's own references, so both have to go.
+- **Rebuild.** After the tool closes, `wakeup()` runs `warmDashboardStep()` one
+  cold load per tick, in the order of `missingWarmStage()`: context, engine,
+  theme, state. Until the first frame, `paint()` draws the splash from
+  `widgets/dashboard/splash.lua`. That module and its logo bitmap are loaded
+  only while the splash shows and are dropped after the first frame, when a
+  tool opens and in `close()`.
+- **State that must survive** lives on the widget, not in a module that is
+  released: the last flight time and total flight time (`flightTimeLast`,
+  `totalFlightLast`) were module-level values in `objects/time/flight.lua` and
+  `total.lua`, which a release reset to zero.
+- **Measured** (desktop Lua 5.4.6, `bin/heap_budget`): the tool over the
+  dashboard 1430.5 to 1127.7 kB; per theme the release frees 278 to 388 kB, and
+  every theme is back at its value after the rebuild. The scene "background
+  task, connected" grew by one step of the string table, see
+  `docs/heap-budget.md`.
 
 ---
 

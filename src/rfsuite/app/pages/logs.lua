@@ -1,18 +1,18 @@
 -- System -> Logs browser/viewer.
 
 local requireModule = package.loaded["rfsuite.lib.require"] or assert(loadfile("lib/require.lua"))()
+local pageModules = requireModule("app/page_modules.lua")
 local closeKey = requireModule("app/close_key.lua")
 local header = requireModule("app/header.lua")
 local ini = requireModule("lib/ini.lua")
 local tileGrid = requireModule("app/tile_grid.lua")
 local logColumns = requireModule("lib/log_columns.lua")
+local ethosVersion = requireModule("lib/ethos_version.lua")
 
 -- Codec only this page uses; freed when the page closes.
 local UNLOAD_PACKAGE_KEYS = {"rfsuite.lib.log_columns"}
 local function unloadPageModules()
-  for i = 1, #UNLOAD_PACKAGE_KEYS do
-    package.loaded[UNLOAD_PACKAGE_KEYS[i]] = nil
-  end
+  pageModules.release(UNLOAD_PACKAGE_KEYS)
 end
 
 local PAGE_TITLE = "@i18n(app.modules.logs.name)@"
@@ -560,15 +560,17 @@ local function open(opts)
     })
     updateZoomButtons(minusButton, plusButton)
 
-    progress = form.openProgressDialog({
-      title = "@i18n(app.modules.logs.name)@",
-      message = "@i18n(app.modules.logs.loading)@",
-      close = function() end,
-      wakeup = function() end,
-    })
-    if progress then
-      progress:value(0)
-      progress:closeAllowed(false)
+    if ethosVersion.progressDialogSafe() then
+      progress = form.openProgressDialog({
+        title = "@i18n(app.modules.logs.name)@",
+        message = "@i18n(app.modules.logs.loading)@",
+        close = function() end,
+        wakeup = function() end,
+      })
+      if progress then
+        progress:value(0)
+        progress:closeAllowed(false)
+      end
     end
 
     wakeupHandler = function()

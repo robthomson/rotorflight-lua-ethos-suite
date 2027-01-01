@@ -45,16 +45,33 @@
 
 local requireModule = package.loaded["rfsuite.lib.require"] or assert(loadfile("lib/require.lua"))()
 
--- Modules only the wizard uses: dispose() frees the ones this visit loaded,
--- as app/page_runtime.lua's unloadPackageKeys does for other pages. This
--- file runs again on every visit (app/menu_container.lua's loadPage()), so
--- the check is per visit. Each step frees its own the same way
+-- Modules the wizard shell loads at the top of this file. dispose() releases the
+-- ones this visit loaded (app/setup_wizard_ui.lua's unload(), through
+-- app/page_modules.lua). This file runs again on every visit (app/menu_container.lua's
+-- loadPage()), so the check is per visit. A module already loaded when the wizard
+-- opens belongs to someone else and is not in shellOwned; one another owner asks
+-- for during the visit is kept by app/page_modules.lua (tasks/session.lua keeps
+-- msp_governor_config, for example). Each step frees its own the same way
 -- (app/setup_wizard_ui.lua's notLoaded()).
+--
+-- Every module required below is listed, plus heli3d, except the shared ones
+-- (bus, header, msp_status, msp_eeprom, ...) and two that app/tool.lua keeps for
+-- the whole session: app/servo_bus_guard.lua, and the msp_serial_config it holds.
 local SHELL_MODULES = {
-  "rfsuite.lib.msp_mixer_input", "rfsuite.lib.msp_mixer_config", "rfsuite.lib.msp_servo_config",
-  "rfsuite.lib.msp_servo", "rfsuite.lib.msp_rc_channels", "rfsuite.lib.msp_motor",
-  "rfsuite.lib.msp_arming_disabled", "rfsuite.lib.setup_wizard_heli",
-  "rfsuite.app.setup_wizard_ui", "rfsuite.app.setup_wizard_art", "rfsuite.lib.heli3d",
+  -- Mixer and swash reads and writes.
+  "rfsuite.lib.msp_mixer_input", "rfsuite.lib.msp_mixer_config", "rfsuite.lib.msp_mixer_override",
+  -- Servo reads and the servo override.
+  "rfsuite.lib.msp_servo_config", "rfsuite.lib.msp_servo", "rfsuite.lib.msp_servo_override",
+  -- Motor reads and the motor override, and the tracker that re-sends the timed
+  -- overrides (lib/override_hold.lua).
+  "rfsuite.lib.msp_motor", "rfsuite.lib.msp_motor_override", "rfsuite.lib.override_hold",
+  -- Receiver and arming checks.
+  "rfsuite.lib.msp_rc_channels", "rfsuite.lib.msp_arming_hold",
+  -- Board read, and the governor and feature reads and writes the wizard saves.
+  "rfsuite.lib.msp_board_info", "rfsuite.lib.msp_feature_config", "rfsuite.lib.msp_governor_config",
+  -- The wizard's own model, screens and drawing; heli3d is loaded by setup_wizard_art.
+  "rfsuite.lib.setup_wizard_heli", "rfsuite.app.setup_wizard_ui", "rfsuite.app.setup_wizard_art",
+  "rfsuite.lib.heli3d",
 }
 local shellOwned = {}
 for i = 1, #SHELL_MODULES do
@@ -83,7 +100,7 @@ local overrideHold = requireModule("lib/override_hold.lua")
 local motorOverride = requireModule("lib/msp_motor_override.lua")
 local motorRead = requireModule("lib/msp_motor.lua")
 local rcChannels = requireModule("lib/msp_rc_channels.lua")
-local armingDisabled = requireModule("lib/msp_arming_disabled.lua")
+local armingDisabled = requireModule("lib/msp_arming_hold.lua")
 local heli = requireModule("lib/setup_wizard_heli.lua")
 local ui = requireModule("app/setup_wizard_ui.lua")
 -- Steps draw with it; loaded here so they share one copy.
@@ -302,6 +319,7 @@ local function open(opts)
   local function mayBlockArming() return armed ~= true and armedUnconfirmed ~= true end
   local handshakeDone = nil
   local armingBlocked = false
+  local wizardHold = nil   -- the arming hold token of this wizard, while it holds the block
 
   local stepIndex = 1
   local step = nil         -- instance of STEPS[stepIndex]
@@ -388,10 +406,34 @@ local function open(opts)
     send(servoOverride.buildWriteAllMessage(heli.SERVO_OFF))
   end
 
+  -- The wizard holds the arming block as a save does (lib/msp_arming_hold.lua hold), so a
+  -- save that ends while the wizard is open does not release it. The hold is taken once and
+  -- given back once; a block sent again after a restart does not take another.
+  local function releaseWizardBlock()
+    armingBlocked = false
+    local token = wizardHold
+    if token == nil then return end
+    wizardHold = nil
+    armingDisabled.release(send, token)
+  end
+
   local function blockArming(blocked)
     if armingBlocked == blocked then return end
     armingBlocked = blocked
-    send(armingDisabled.buildWriteMessage(blocked))
+    if not blocked then
+      releaseWizardBlock()
+      return
+    end
+    if wizardHold ~= nil then
+      -- Another controller on the link takes a new hold; the old one's release stays owed to it.
+      local message, token = armingDisabled.reblock(wizardHold)
+      wizardHold = token
+      send(message)
+    else
+      local message, token = armingDisabled.hold()
+      wizardHold = token
+      send(message)
+    end
   end
 
   local function canMove()
@@ -1203,7 +1245,7 @@ local function open(opts)
     holds:clear()
     releaseMotor()
     if loaded then clearAllOverrides() end
-    blockArming(false)
+    releaseWizardBlock()
     closeProgress()
     closeMessage()
     if sessionHandler then

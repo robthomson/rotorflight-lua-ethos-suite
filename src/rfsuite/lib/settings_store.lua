@@ -470,9 +470,15 @@ end
 -- ENOENT is errno 2 in most C libraries, the test startupGlassesEnabled() below
 -- makes. The Ethos simulator, a WebAssembly build, numbers it 44 and reports the
 -- same message, so the message counts too.
-local function isMissing(code, message)
-  if code == nil or code == 2 then return true end
+local function isNoSuchFile(code, message)
+  if code == 2 then return true end
   return type(message) == "string" and message:find("No such file or directory", 1, true) ~= nil
+end
+
+-- A platform that returns no code at all is taken at its word for the settings
+-- level (see load); the startup glasses gate does not take it (see startupGlassesEnabled).
+local function isMissing(code, message)
+  return code == nil or isNoSuchFile(code, message)
 end
 
 local function isFileMissing()
@@ -548,8 +554,11 @@ end
 -- Startup only needs this flag. Loading and normalizing every setting here can
 -- exhaust Ethos's init instruction budget as saved dashboard sections grow.
 -- Stream without building tables, keeping the INI reader's last-value-wins rule.
+-- Reads two keys of the [activelook] section: register_glasses (the ETHOS Glasses menu switch,
+-- which the suite registers at boot) and enabled (the Rotorflight ActiveLook switch). Returns
+-- both as booleans.
 local function readStartupGlasses(file)
-  local section, value
+  local section, registerValue, enabledValue
   while true do
     local line, err = file:read("L")
     if not line then
@@ -562,28 +571,36 @@ local function readStartupGlasses(file)
       section = heading:match("^%s*(.-)%s*$")
     elseif section == "activelook" then
       local saved = line:match("^register_glasses%s-=%s-(.*)$")
-      if saved then value = tonumber(saved) or saved end
+      if saved then registerValue = tonumber(saved) or saved end
+      saved = line:match("^enabled%s-=%s-(.*)$")
+      if saved then enabledValue = tonumber(saved) or saved end
     end
   end
-  return coerceBool(value, activelookConfig.DEFAULTS.register_glasses)
+  return coerceBool(registerValue, activelookConfig.DEFAULTS.register_glasses),
+    coerceBool(enabledValue, activelookConfig.DEFAULTS.enabled)
 end
 
+-- Returns register_glasses and enabled, both booleans (see readStartupGlasses).
 function settings_store.startupGlassesEnabled()
   local file, openError, code = io.open(SETTINGS_PATH, "rb")
   if not file then
-    -- ENOENT is the only failure that means no saved preference exists.
-    -- Unknown failures must reach main.init's guarded boot diagnostic too.
-    if code == 2 then return activelookConfig.DEFAULTS.register_glasses end
+    -- Only ENOENT means no saved preference exists (isNoSuchFile). An open that returns
+    -- no code is not taken as missing here: the preference may be unreadable, and the
+    -- widget must then load as before. Unknown failures must reach main.init's guarded
+    -- boot diagnostic too.
+    if isNoSuchFile(code, openError) then
+      return activelookConfig.DEFAULTS.register_glasses, activelookConfig.DEFAULTS.enabled
+    end
     error(openError or "Cannot open glasses settings file", 0)
   end
-  local ok, value = pcall(readStartupGlasses, file)
+  local ok, registerValue, enabledValue = pcall(readStartupGlasses, file)
   local closed, err = file:close()
-  if not ok then error(value, 0) end
+  if not ok then error(registerValue, 0) end
   -- ETHOS close() returns no values on success; standard Lua returns true.
   if closed == false or (closed == nil and err ~= nil) then
     error(err or "Cannot close glasses settings file", 0)
   end
-  return value
+  return registerValue, enabledValue
 end
 
 -- Writes a table that withDefaults() has already normalized.
@@ -630,10 +647,6 @@ function settings_store.same(a, b)
   return true
 end
 
-function settings_store.loggingEnabled(settings)
-  return true
-end
-
 -- `type(section) == "table" and section.key or nil` looks equivalent to an
 -- explicit index but isn't: when section.key is itself boolean false, `and`
 -- short-circuits to false, and `false or nil` then discards it in favor of
@@ -643,6 +656,13 @@ end
 local function fieldValue(section, key)
   if type(section) ~= "table" then return nil end
   return section[key]
+end
+
+-- Telemetry logging (the CSV log of each flight, LOGS:/rfsuite/telemetry) is on by default; the
+-- pilot can switch it off in Settings > General.
+function settings_store.loggingEnabled(settings)
+  local general = type(settings) == "table" and settings.general or nil
+  return coerceBool(fieldValue(general, "telemetry_logging"), DEFAULTS.general.telemetry_logging) == true
 end
 
 function settings_store.loggingSampleInterval(settings)
@@ -734,6 +754,28 @@ function settings_store.audioSwitches(settings)
   -- The switches section has no defaults to merge. Keep this cheap because the
   -- background audio-switch task calls it from a tight Ethos scheduler slice.
   return tableClone.shallow(type(settings) == "table" and settings.switches or nil)
+end
+
+-- A switch announcement's value as tasks/audio_switches.lua reads it: "category,member", two
+-- numbers, the source the switch is. Returns both numbers, or nil for anything else. The one
+-- rule for whether a switch counts: the background task loads that module only when one does.
+function settings_store.parseAudioSwitch(value)
+  if type(value) ~= "string" then return nil end
+  local category, member = value:match("([^,]+),([^,]+)")
+  category, member = tonumber(category), tonumber(member)
+  if not category or not member then return nil end
+  return category, member
+end
+
+-- True when at least one switch announcement is configured. Reads the section in place, without
+-- a copy: the background task asks on every settings.update, mostly for pilots without switches.
+function settings_store.audioSwitchesConfigured(settings)
+  local switches = type(settings) == "table" and settings.switches or nil
+  if type(switches) ~= "table" then return false end
+  for _, value in pairs(switches) do
+    if settings_store.parseAudioSwitch(value) then return true end
+  end
+  return false
 end
 
 function settings_store.dashboard(settings)

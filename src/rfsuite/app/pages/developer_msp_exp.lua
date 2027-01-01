@@ -1,6 +1,7 @@
 -- Developer -> MSP Experimental.
 
 local requireModule = package.loaded["rfsuite.lib.require"] or assert(loadfile("lib/require.lua"))()
+local pageModules = requireModule("app/page_modules.lua")
 local bus = requireModule("lib/bus.lua")
 local closeKey = requireModule("app/close_key.lua")
 local header = requireModule("app/header.lua")
@@ -8,13 +9,12 @@ local settingsStore = requireModule("lib/settings_store.lua")
 local settingsSave = requireModule("app/settings_save.lua")
 local mspExp = requireModule("lib/msp_experimental.lua")
 local eeprom = requireModule("lib/msp_eeprom.lua")
+local ethosVersion = requireModule("lib/ethos_version.lua")
 
 -- Codec only this page uses; freed when the page closes.
 local UNLOAD_PACKAGE_KEYS = {"rfsuite.lib.msp_experimental"}
 local function unloadPageModules()
-  for i = 1, #UNLOAD_PACKAGE_KEYS do
-    package.loaded[UNLOAD_PACKAGE_KEYS[i]] = nil
-  end
+  pageModules.release(UNLOAD_PACKAGE_KEYS)
 end
 
 local PAGE_TITLE = "@i18n(app.modules.settings.txt_developer)@ / @i18n(app.modules.msp_exp.name)@"
@@ -94,6 +94,7 @@ local function open(opts)
 
   local function showDialog(title)
     closeDialog()
+    if not ethosVersion.progressDialogSafe() then return end
     dialog = form.openProgressDialog({
       title = title,
       message = title,
